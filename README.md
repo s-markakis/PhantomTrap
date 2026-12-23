@@ -228,7 +228,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-CI runs the suite on Python 3.9–3.12 and checks formatting with `black` on every
+CI runs the suite on Python 3.10–3.13 and checks formatting with `black` on every
 push and pull request (`.github/workflows/ci.yml`).
 
 | Test Suite                | Coverage Area                                                |
