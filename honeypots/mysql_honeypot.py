@@ -319,6 +319,16 @@ class MySQLClientHandler:
         port = peername[1] if peername else 0
 
         try:
+            # Before the login is read, so its credentials have a session.
+            if self.honeypot.on_connection:
+                from core.manager import HoneypotSession
+
+                session = HoneypotSession(ip, port, "mysql", self.honeypot.port)
+                if await self.honeypot.on_connection(session) is False:
+                    return
+                self.session_id = session.session_id
+                self.honeypot.sessions[session.session_id] = session
+
             greeting = _build_greeting_packet(
                 self.salt, self.connection_id, self._server_version
             )
@@ -333,15 +343,6 @@ class MySQLClientHandler:
 
             self.writer.write(_build_ok_packet(2))
             await self.writer.drain()
-
-            # Notify connection
-            if self.honeypot.on_connection:
-                from core.manager import HoneypotSession
-
-                session = HoneypotSession(ip, port, "mysql", self.honeypot.port)
-                await self.honeypot.on_connection(session)
-                self.session_id = session.session_id
-                self.honeypot.sessions[session.session_id] = session
 
             # Command loop
             while True:
@@ -410,6 +411,7 @@ class MySQLClientHandler:
             pass
         finally:
             # End session
+            self.honeypot.sessions.pop(self.session_id, None)
             if self.session_id and self.honeypot.on_session_end:
                 try:
                     await self.honeypot.on_session_end(self.session_id)

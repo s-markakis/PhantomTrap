@@ -17,6 +17,7 @@ import asyncio
 import logging
 import json
 import os
+import signal
 import sys
 from collections import deque
 from datetime import datetime
@@ -24,6 +25,10 @@ from typing import Dict, List, Optional, Any
 from enum import Enum
 import uuid
 
+# `python3 core/manager.py` puts core/ on sys.path, not the repo root.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.sanitize import escape_control
 from core.timeutil import utcnow
 
 
@@ -128,6 +133,14 @@ class HoneypotSession:
         }
 
 
+class _SafeFormatter(logging.Formatter):
+    """Escapes control characters: most of what is logged here is attacker input."""
+
+    def formatMessage(self, record):
+        record.message = escape_control(record.message)
+        return super().formatMessage(record)
+
+
 class HoneypotManager:
     """
     Main honeypot management system
@@ -180,9 +193,13 @@ class HoneypotManager:
 
     def _setup_logging(self):
         """Setup logging configuration"""
-        log_level = getattr(logging, self.config.get("log_level", "INFO"))
+        # Flat keys are the pre-2.1 layout; the shipped config nests them.
+        settings = {**self.config, **self.config.get("logging", {})}
+        log_level = getattr(logging, settings.get("log_level", "INFO"))
+        log_file = settings.get("log_file", "honeypot.log")
+        os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
 
-        formatter = logging.Formatter(
+        formatter = _SafeFormatter(
             "[%(asctime)s] %(name)s - %(levelname)s: %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
@@ -191,7 +208,7 @@ class HoneypotManager:
         console_handler.setLevel(log_level)
         console_handler.setFormatter(formatter)
 
-        file_handler = logging.FileHandler(self.config.get("log_file", "honeypot.log"))
+        file_handler = logging.FileHandler(log_file)
         file_handler.setLevel(log_level)
         file_handler.setFormatter(formatter)
 
@@ -359,7 +376,15 @@ class HoneypotManager:
             task = asyncio.create_task(honeypot.start())
             tasks.append(task)
 
-        await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        running = 0
+        for hp_id, result in zip(self.honeypots, results):
+            if isinstance(result, Exception):
+                self.logger.error(f"{hp_id} is not running: {result}")
+            else:
+                running += 1
+        if not running:
+            raise RuntimeError("No honeypot could be started")
 
         # Start dashboard if enabled
         dashboard_config = self.config.get("dashboard", {})
@@ -379,14 +404,21 @@ class HoneypotManager:
             asyncio.create_task(self._periodic_campaign_detection())
 
         self.logger.info("=" * 70)
-        self.logger.info(f"All honeypots running ({len(self.honeypots)} services)")
+        self.logger.info(f"Honeypots running: {running} of {len(self.honeypots)}")
         self.logger.info("=" * 70)
 
     async def stop(self):
         """Stop all honeypots"""
         self.logger.info("Stopping all honeypots...")
+        # Score and save whoever is still connected before anything goes away.
+        for session_id in list(self.active_sessions):
+            await self.end_session(session_id)
         for hp_id, honeypot in self.honeypots.items():
-            await honeypot.stop()
+            try:
+                # Python 3.12+ servers wait for open connections to finish.
+                await asyncio.wait_for(honeypot.stop(), timeout=5)
+            except Exception as e:
+                self.logger.warning(f"{hp_id} did not stop cleanly: {e!r}")
         if self.dashboard:
             await self.dashboard.stop()
         if self.intelligence_feed and hasattr(self.intelligence_feed, "close"):
@@ -396,11 +428,11 @@ class HoneypotManager:
         self.logger.info("All honeypots stopped")
 
     async def _on_connection(self, session: HoneypotSession):
-        """Handle new connection"""
+        """Handle new connection. Returns False if it must be dropped."""
         # Rate limiting
         if self.rate_limiter and not self.rate_limiter.is_allowed(session.source_ip):
             self.logger.debug(f"Rate limited: {session.source_ip}")
-            return
+            return False
 
         self.logger.info(
             f"New connection: {session.source_ip}:{session.source_port} -> "
@@ -734,11 +766,22 @@ async def main():
 
     manager = HoneypotManager(config)
     await manager.initialize()
-    await manager.start()
+
+    shutdown = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            asyncio.get_running_loop().add_signal_handler(sig, shutdown.set)
+        except NotImplementedError:  # Windows
+            pass
 
     try:
-        while True:
-            await asyncio.sleep(60)
+        await manager.start()
+        while not shutdown.is_set():
+            try:
+                await asyncio.wait_for(shutdown.wait(), timeout=60)
+                break
+            except asyncio.TimeoutError:
+                pass
             stats = manager.get_statistics()
             print(
                 f"\n[Stats] Connections: {stats['total_connections']}, "
@@ -746,10 +789,16 @@ async def main():
                 f"Malware: {stats['malware_captured']}, "
                 f"Unique IPs: {stats['unique_attackers']}"
             )
-    except KeyboardInterrupt:
+    except RuntimeError as e:
+        sys.exit(f"[!] {e}")
+    finally:
         print("\n[*] Shutting down...")
         await manager.stop()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # Run the importable module, not this __main__ copy: the honeypots import
+    # core.manager, and there must be only one set of its enums and classes.
+    from core.manager import main as run
+
+    asyncio.run(run())

@@ -235,13 +235,19 @@ class HTTPHoneypot:
         self.on_authentication: Optional[Callable] = None
         self.on_command: Optional[Callable] = None
         self.on_file_download: Optional[Callable] = None
+        self.on_session_end: Optional[Callable] = None
 
         self.sessions: Dict[str, Any] = {}
         # IP -> session cookie -> request history
         self._session_cookies: Dict[str, str] = {}
         self._authenticated_cookies: set = set()
-        # IP+cookie -> manager session_id
+        # IP -> manager session_id. HTTP has no disconnect to end a session on,
+        # so one lasts until the client has been idle for this long.
         self._ip_sessions: Dict[str, str] = {}
+        self._last_seen: Dict[str, float] = {}
+        self.session_idle_seconds = config.get("session_idle_seconds", 300)
+        self.max_upload_bytes = config.get("max_upload_bytes", 10 * 1024 * 1024)
+        self._reaper: Optional[asyncio.Task] = None
 
         # Login credentials that grant access
         self._valid_logins = config.get(
@@ -262,9 +268,30 @@ class HTTPHoneypot:
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, self.bind_address, self.port)
         await self.site.start()
+        self._reaper = asyncio.create_task(self._reap_idle_sessions())
         self.logger.info(f"HTTP honeypot listening on port {self.port}")
 
+    async def _reap_idle_sessions(self):
+        while True:
+            await asyncio.sleep(max(1, self.session_idle_seconds / 4))
+            await self.expire_sessions(self.session_idle_seconds)
+
+    async def expire_sessions(self, idle_seconds: float):
+        """End every session whose client has been quiet for ``idle_seconds``."""
+        cutoff = time.monotonic() - idle_seconds
+        for ip in [ip for ip, seen in self._last_seen.items() if seen <= cutoff]:
+            del self._last_seen[ip]
+            session_id = self._ip_sessions.pop(ip, None)
+            if session_id and self.on_session_end:
+                try:
+                    await self.on_session_end(session_id)
+                except Exception as e:
+                    self.logger.error(f"Failed to end HTTP session: {e}")
+
     async def stop(self):
+        if self._reaper:
+            self._reaper.cancel()
+        await self.expire_sessions(0)
         if self.runner:
             await self.runner.cleanup()
             self.logger.info("HTTP honeypot stopped")
@@ -293,17 +320,22 @@ class HTTPHoneypot:
         self.logger.info(f"HTTP {command_str} from {ip}")
 
         # Create/track session
-        session_key = f"{ip}:{session_cookie}"
-        session_id = self._ip_sessions.get(session_key)
+        session_id = self._ip_sessions.get(ip)
+        self._last_seen[ip] = time.monotonic()
 
         if not session_id:
             if self.on_connection:
                 from core.manager import HoneypotSession
 
                 session = HoneypotSession(ip, 0, "http", self.port)
-                await self.on_connection(session)
                 session_id = session.session_id
-                self._ip_sessions[session_key] = session_id
+                self._ip_sessions[ip] = session_id
+                if await self.on_connection(session) is False:
+                    self._ip_sessions.pop(ip, None)
+                    self._last_seen.pop(ip, None)
+                    if request.transport:
+                        request.transport.abort()
+                    return web.Response()
 
         if self.on_command:
             await self.on_command(session_id, command_str)
@@ -341,6 +373,16 @@ class HTTPHoneypot:
         response = self._build_response(path, method, request, session_cookie)
         return response
 
+    async def _read_upload(self, part) -> bytes:
+        """Read one uploaded file, keeping at most ``max_upload_bytes`` of it."""
+        data = bytearray()
+        while len(data) < self.max_upload_bytes:
+            chunk = await part.read_chunk(65536)
+            if not chunk:
+                break
+            data += chunk
+        return bytes(data[: self.max_upload_bytes])
+
     async def _handle_post(
         self, request: web.Request, ip: str, session_id: str, session_cookie: str
     ):
@@ -351,7 +393,7 @@ class HTTPHoneypot:
                 reader = await request.multipart()
                 async for part in reader:
                     if part.filename:
-                        file_data = await part.read()
+                        file_data = await self._read_upload(part)
                         self.logger.warning(
                             f"File upload from {ip}: {part.filename} ({len(file_data)} bytes)"
                         )

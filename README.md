@@ -5,7 +5,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/python-3.9%2B-blue" alt="Python">
-  <img src="https://img.shields.io/badge/tests-158%20passed-brightgreen" alt="Tests">
+  <a href="https://github.com/s-markakis/PhantomTrap/actions/workflows/ci.yml"><img src="https://github.com/s-markakis/PhantomTrap/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/version-2.0.0-orange" alt="Version">
 </p>
@@ -55,7 +55,7 @@ PhantomTrap deploys realistic SSH, HTTP, and MySQL honeypots that are designed t
 
 ```bash
 # Clone the repository
-git clone https://github.com/SP1R4/PhantomTrap.git
+git clone https://github.com/s-markakis/PhantomTrap.git
 cd PhantomTrap
 
 # Create virtual environment
@@ -68,14 +68,13 @@ pip install -r requirements.txt
 # Create data directories
 mkdir -p data/{malware,signatures,sessions,logs}
 
-# Generate SSH host key (required for SSH honeypot)
-ssh-keygen -t rsa -b 2048 -f data/ssh_host_key -N ""
-
 # Run
 sudo python3 core/manager.py
 ```
 
-The dashboard will be available at `http://127.0.0.1:8080` (default credentials: `admin` / `changeme123`).
+The SSH host key is generated on first run. Stop with Ctrl+C or SIGTERM: sessions still open are scored and saved first.
+
+The dashboard will be available at `http://127.0.0.1:8080` (default credentials: `admin` / `changeme123`). It refuses to start on any non-loopback address until you change the default password.
 
 ---
 
@@ -162,7 +161,7 @@ The HTTP honeypot supports `apache`, `nginx`, and `iis` personalities. All heade
 ├── config/
 │   └── honeypot_config.json  # Main configuration
 │
-├── tests/                    # 158 tests (pytest)
+├── tests/                    # pytest suite
 ├── requirements.txt          # runtime dependencies
 ├── requirements-dev.txt      # + test/lint tooling
 ├── Dockerfile
@@ -185,7 +184,8 @@ The HTTP honeypot supports `apache`, `nginx`, and `iis` personalities. All heade
   for a URL makes the honeypot host fetch and store the file (SHA256-named, in
   `data/malware/`), feeding the YARA/alerting pipeline. **Off by default** — it
   makes outbound requests, so only enable it behind strict egress controls.
-  Bounded by `max_download_bytes` and `download_timeout`.
+  Bounded by `max_download_bytes` and `download_timeout`. Loopback, private and
+  cloud-metadata addresses are refused, on redirects too.
 
 ### HTTP Honeypot
 
@@ -194,6 +194,8 @@ The HTTP honeypot supports `apache`, `nginx`, and `iis` personalities. All heade
 - Session cookies (`PHPSESSID`) with stateful login flow
 - Dynamic headers: `ETag`, `Last-Modified`, `X-Request-ID`, `Cache-Control`
 - Timing variance to mimic real server response times
+- One session per client IP, closed and saved after `session_idle_seconds` (default 300) without a request
+- Uploaded files are captured up to `max_upload_bytes` (default 10 MB)
 
 ### MySQL Honeypot
 
@@ -226,25 +228,25 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-```
-158 passed
-```
-
-CI runs the suite on Python 3.9–3.12 and checks formatting with `black` on every
+CI runs the suite on Python 3.10–3.13 and checks formatting with `black` on every
 push and pull request (`.github/workflows/ci.yml`).
 
-| Test Suite             | Tests | Coverage Area                                    |
-|------------------------|-------|--------------------------------------------------|
-| test_behavioral.py     | 18    | Timing, n-grams, credential patterns, tool ID    |
-| test_correlator.py     | 8     | IP linking, campaign detection                   |
-| test_dashboard.py      | 19    | API endpoints, auth, WebSocket, pagination       |
-| test_database.py       | 15    | Session CRUD, profiles, campaigns, stats, alerts |
-| test_fake_filesystem.py| 25    | /proc, ls, globs, paths, file ops, content       |
-| test_http_honeypot.py  | 19    | Routes, cookies, headers, personalities          |
-| test_mysql_honeypot.py | 18    | Protocol, COM_PING, SHOW, errors, connection IDs |
-| test_rate_limiter.py   | 6     | Per-IP limits, global flood cap, reset           |
-| test_ssh_auth.py       | 5     | Credential acceptance, accept-after-failures     |
-| test_threat_analyzer.py| 15    | Pattern matching, classification, scoring        |
+| Test Suite                | Coverage Area                                                |
+|---------------------------|--------------------------------------------------------------|
+| test_behavioral.py        | Timing, n-grams, credential patterns, tool ID                |
+| test_correlator.py        | IP linking, campaign detection                               |
+| test_dashboard.py         | API endpoints, auth, WebSocket, pagination                   |
+| test_database.py          | Session CRUD, profiles, campaigns, stats, alerts             |
+| test_fake_filesystem.py   | /proc, ls, globs, paths, file ops, content                   |
+| test_http_honeypot.py     | Routes, cookies, headers, personalities                      |
+| test_mysql_honeypot.py    | Protocol, COM_PING, SHOW, errors, connection IDs             |
+| test_rate_limiter.py      | Per-IP limits, global flood cap, reset                       |
+| test_ssh_auth.py          | Credential acceptance, accept-after-failures                 |
+| test_threat_analyzer.py   | Pattern matching, classification, scoring                    |
+| test_alert_system.py      | Webhook/Telegram payloads, no secrets in logs                |
+| test_capture_integrity.py | Real clients: startup, attribution, session lifecycle        |
+| test_download.py          | SSRF guard, redirects, size limit                            |
+| test_ssh_integration.py   | Interactive login with a real SSH client                     |
 
 ---
 
@@ -264,6 +266,10 @@ docker run -d --name phantomtrap \
   -v phantomtrap-data:/opt/phantomtrap/data \
   phantomtrap
 ```
+
+To reach the dashboard through the published port, mount your own
+`config/honeypot_config.json` with `dashboard.bind_address` set to `0.0.0.0` and
+a new `dashboard.password`.
 
 Captured sessions, malware, and signatures persist in the `phantomtrap-data`
 volume. For containment, run it on an isolated network and restrict egress (see

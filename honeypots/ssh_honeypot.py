@@ -9,10 +9,13 @@ import asyncssh
 from asyncssh import SSHServer, SSHServerSession, SSHServerChannel
 from typing import Optional, Callable, Dict, Any, List
 from datetime import datetime, timezone
+import functools
 import os
 import random
 import time
 
+from core.system_profile import SystemProfile
+from honeypots import download
 from honeypots.fake_filesystem import RealisticFilesystem
 
 
@@ -27,6 +30,9 @@ DEFAULT_CREDENTIALS = [
     ("ubuntu", "ubuntu"),
     ("test", "test"),
 ]
+
+# Longest line the shell keeps, like a terminal in canonical mode.
+MAX_INPUT_LINE = 4096
 
 
 class HoneypotSSHServerSession(SSHServerSession):
@@ -53,6 +59,7 @@ class HoneypotSSHServerSession(SSHServerSession):
             "HOSTNAME": self._hostname,
         }
         self._input_buffer = ""
+        self._interactive = True
 
     def connection_made(self, chan: SSHServerChannel):
         self._chan = chan
@@ -63,6 +70,7 @@ class HoneypotSSHServerSession(SSHServerSession):
         return True
 
     def exec_requested(self, command: str) -> bool:
+        self._interactive = False
         asyncio.ensure_future(self._process_command_async(command))
         return True
 
@@ -71,6 +79,8 @@ class HoneypotSSHServerSession(SSHServerSession):
 
     def data_received(self, data, datatype):
         """Handle interactive input."""
+        if not self._interactive:
+            return  # stdin of an exec request: no shell is reading it
         for ch in data:
             if ch == "\r" or ch == "\n":
                 if self._input_buffer.strip():
@@ -92,11 +102,13 @@ class HoneypotSSHServerSession(SSHServerSession):
                 if not self._input_buffer:
                     self._chan.write("logout\n")
                     self._chan.close()
-            else:
+            elif len(self._input_buffer) < MAX_INPUT_LINE:
                 self._input_buffer += ch
                 self._chan.write(ch)
 
     def _send_prompt(self):
+        if self._chan.is_closing():
+            return
         cwd = self.filesystem.cwd
         if cwd == "/root":
             cwd_display = "~"
@@ -111,7 +123,8 @@ class HoneypotSSHServerSession(SSHServerSession):
 
     async def _process_command_async(self, command: str):
         """Process a command with realistic timing."""
-        self._chan.write("\n")
+        if self._interactive:
+            self._chan.write("\n")
 
         # Log the command
         self.session_data["commands"].append(
@@ -127,7 +140,7 @@ class HoneypotSSHServerSession(SSHServerSession):
         # Process shell syntax (chaining with ;, &&, ||)
         output = await self._execute_shell_line(command)
 
-        if output:
+        if output and not self._chan.is_closing():
             # Realistic timing
             await asyncio.sleep(random.uniform(0.01, 0.05))
             self._chan.write(output)
@@ -135,7 +148,10 @@ class HoneypotSSHServerSession(SSHServerSession):
                 self._chan.write("\n")
 
         self._env["PWD"] = self.filesystem.cwd
-        self._send_prompt()
+        if self._interactive:
+            self._send_prompt()
+        elif not self._chan.is_closing():
+            self._chan.exit(0)
 
     async def _execute_shell_line(self, line: str) -> str:
         """Execute a shell line handling ;, &&, ||."""
@@ -1040,8 +1056,9 @@ class HoneypotSSHServerSession(SSHServerSession):
         return ""
 
     def _cmd_exit(self, args, flags, pos_args) -> str:
-        self._chan.write("logout\n")
-        self._chan.close()
+        if self._interactive:
+            self._chan.write("logout\n")
+        self._chan.exit(0)
         return ""
 
     def pty_requested(self, term_type: str, term_size: tuple, term_modes: dict) -> bool:
@@ -1065,12 +1082,26 @@ class HoneypotSSHServer(SSHServer):
         self._conn = conn
         peername = conn.get_extra_info("peername")
         if peername:
-            ip, port = peername[0], peername[1]
-            asyncio.create_task(self.honeypot._handle_connection(ip, port, conn, self))
+            # The session exists before anything is awaited, so even the first
+            # login attempt has somewhere to be recorded.
+            session = self.honeypot._open_session(peername[0], peername[1])
+            self._session_id = session.session_id
+            asyncio.create_task(self.honeypot._announce(session, conn))
 
     def connection_lost(self, exc):
+        self.honeypot.sessions.pop(self._session_id, None)
         if self._session_id and self.honeypot.on_session_end:
             asyncio.create_task(self.honeypot.on_session_end(self._session_id))
+
+    def session_requested(self):
+        """Return the interactive shell session for this connection.
+
+        asyncssh calls this (no args) when the client opens a session channel;
+        it must return an SSHServerSession. This is the supported hook — passing
+        the factory as process_factory/session_factory to create_server makes
+        asyncssh call it with channel arguments it cannot accept.
+        """
+        return self.honeypot._create_session(self._session_id)
 
     def begin_auth(self, username: str) -> bool:
         self._auth_username = username
@@ -1092,6 +1123,9 @@ class HoneypotSSHServer(SSHServer):
 class SSHHoneypot:
     """SSH Honeypot Service"""
 
+    # Failure counters are keyed by a name the attacker chooses.
+    MAX_TRACKED_USERS = 10_000
+
     def __init__(self, config: Dict[str, Any], logger, system_profile=None):
         self.config = config
         self.logger = logger
@@ -1108,7 +1142,6 @@ class SSHHoneypot:
 
         self.sessions = {}
         self._auth_failures: Dict[str, int] = {}
-        self._server_instances: Dict[str, "HoneypotSSHServer"] = {}
 
         # Accepted credentials and lockout policy, resolved once from config.
         raw_creds = config.get("credentials", DEFAULT_CREDENTIALS)
@@ -1130,7 +1163,8 @@ class SSHHoneypot:
         if not os.path.exists(key_path):
             key = asyncssh.generate_private_key("ssh-rsa")
             os.makedirs(os.path.dirname(key_path), exist_ok=True)
-            with open(key_path, "w") as f:
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
                 f.write(key.export_private_key().decode())
             self.logger.info(f"Generated new SSH host key: {key_path}")
         return key_path
@@ -1143,7 +1177,7 @@ class SSHHoneypot:
                 self.bind_address,
                 self.port,
                 server_host_keys=[self.host_key],
-                process_factory=self._create_session,
+                server_version=self._ssh_version(),
             )
             self.logger.info(f"SSH honeypot listening on port {self.port}")
         except Exception as e:
@@ -1156,75 +1190,61 @@ class SSHHoneypot:
             await self.server.wait_closed()
             self.logger.info("SSH honeypot stopped")
 
-    def _create_session(self):
+    def _ssh_version(self) -> str:
+        """Version for the banner. The default would announce asyncssh."""
+        profile = self.system_profile or SystemProfile()
+        return profile.get_ssh_version()
+
+    def _create_session(self, session_id: Optional[str] = None):
         fs = RealisticFilesystem(self.system_profile)
         return HoneypotSSHServerSession(
-            self._session_callback,
+            functools.partial(self._session_callback, session_id),
             fs,
             system_profile=self.system_profile,
             username="root",
         )
 
-    async def _session_callback(self, event_type: str, data: Any):
+    async def _session_callback(
+        self, session_id: Optional[str], event_type: str, data: Any
+    ):
         if event_type == "command":
             if self.on_command:
-                # Find session_id for this connection
-                session_id = self._get_latest_session_id()
                 await self.on_command(session_id, data)
         elif event_type == "download_attempt":
             url = data
             self.logger.warning(f"Download attempt: {url}")
             if self.fetch_downloads:
-                session_id = self._get_latest_session_id()
                 asyncio.create_task(self._capture_download(session_id, url))
 
     async def _capture_download(self, session_id: Optional[str], url: str):
         """Fetch a URL an attacker tried to download and hand the bytes to the
-        manager's capture pipeline. Size-capped and timed out; never executes
-        anything. Only runs when `fetch_downloads` is enabled in config.
+        manager's capture pipeline. Size-capped, timed out and limited to public
+        addresses; never executes anything. Only runs when `fetch_downloads` is enabled in config.
         """
         if not session_id or not self.on_file_download:
             return
-        if not url.lower().startswith(("http://", "https://")):
-            return
         try:
-            import aiohttp
-
-            timeout = aiohttp.ClientTimeout(total=self.download_timeout)
-            async with aiohttp.ClientSession(timeout=timeout) as http:
-                async with http.get(url) as resp:
-                    chunks = []
-                    total = 0
-                    async for chunk in resp.content.iter_chunked(65536):
-                        total += len(chunk)
-                        if total > self.max_download_bytes:
-                            self.logger.warning(
-                                f"Download from {url} exceeded "
-                                f"{self.max_download_bytes} bytes; truncating"
-                            )
-                            break
-                        chunks.append(chunk)
-            data = b"".join(chunks)
+            data = await download.fetch_public(
+                url, self.max_download_bytes, self.download_timeout
+            )
             if data:
                 await self.on_file_download(session_id, url, data)
+        except download.Refused as e:
+            self.logger.warning(f"Download refused: {e}")
         except Exception as e:
             self.logger.error(f"Failed to capture download {url}: {e}")
 
-    def _get_latest_session_id(self) -> Optional[str]:
-        """Get the most recently created session ID."""
-        if self.sessions:
-            return list(self.sessions.keys())[-1]
-        return None
-
-    async def _handle_connection(self, ip: str, port: int, conn, server_instance):
+    def _open_session(self, ip: str, port: int):
         from core.manager import HoneypotSession
 
         session = HoneypotSession(ip, port, "ssh", self.port)
-        if self.on_connection:
-            await self.on_connection(session)
         self.sessions[session.session_id] = session
-        server_instance._session_id = session.session_id
-        self._server_instances[session.session_id] = server_instance
+        return session
+
+    async def _announce(self, session, conn):
+        """Tell the manager about a connection; drop it if the manager refuses."""
+        if self.on_connection and await self.on_connection(session) is False:
+            conn.abort()
 
     def _evaluate_auth(self, username: str, password: str) -> bool:
         """Decide whether a credential pair is accepted, updating the per-user
@@ -1238,6 +1258,11 @@ class SSHHoneypot:
             and self._auth_failures.get(username, 0) >= self.accept_after_failures
         ):
             return True
+        if (
+            username not in self._auth_failures
+            and len(self._auth_failures) >= self.MAX_TRACKED_USERS
+        ):
+            self._auth_failures.clear()
         self._auth_failures[username] = self._auth_failures.get(username, 0) + 1
         return False
 
