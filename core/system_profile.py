@@ -139,6 +139,12 @@ class SystemProfile:
             f"#1 SMP {self.kernel_build_date} x86_64 x86_64 x86_64 GNU/Linux"
         )
 
+    def get_ssh_version(self) -> str:
+        """OpenSSH version string as shipped by this distro release."""
+        if self.distro_version_id == "20.04":
+            return "OpenSSH_8.2p1 Ubuntu-4ubuntu0.11"
+        return "OpenSSH_8.9p1 Ubuntu-3ubuntu0.6"
+
     def get_uptime_seconds(self) -> float:
         return time.time() - self.uptime_start
 

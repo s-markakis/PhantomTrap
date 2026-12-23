@@ -12,6 +12,7 @@ import json
 import requests
 from datetime import datetime
 from core.manager import ThreatLevel
+from core.sanitize import escape_control
 
 from core.timeutil import utcnow
 
@@ -122,7 +123,7 @@ class AlertSystem:
 
         color = colors.get(level, "")
 
-        print(f"{color}[ALERT {level}]{reset} {timestamp} - {message}")
+        print(f"{color}[ALERT {level}]{reset} {timestamp} - {escape_control(message)}")
 
     async def _alert_file(self, alert_data: Dict):
         """Write alert to file"""
@@ -198,23 +199,24 @@ Metadata:
                 "CRITICAL": "🚨",
             }
 
-            message = f"{emoji.get(alert_data['level'], '⚠️')} *{alert_data['level']} ALERT*\n\n"
+            message = (
+                f"{emoji.get(alert_data['level'], '⚠️')} {alert_data['level']} ALERT\n\n"
+            )
             message += f"{alert_data['message']}\n\n"
-            message += f"_Time: {alert_data['timestamp']}_"
+            message += f"Time: {alert_data['timestamp']}"
 
             # Send via Telegram Bot API
             url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 
-            data = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
-
-            # Use asyncio to run in thread pool
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(None, requests.post, url, data)
+            # Plain text: a stray _ or * in an attacker's command is invalid
+            # Markdown, and Telegram would reject the whole alert.
+            await self._post_json(url, {"chat_id": chat_id, "text": message})
 
             self.logger.debug("Telegram alert sent")
 
         except Exception as e:
-            self.logger.error(f"Telegram alert failed: {e}")
+            # Type only: the message can contain the URL, and with it the token.
+            self.logger.error(f"Telegram alert failed: {type(e).__name__}")
 
     async def _alert_webhook(self, alert_data: Dict):
         """Send webhook alert"""
@@ -225,14 +227,22 @@ Metadata:
             if not url:
                 return
 
-            # Send POST request
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(None, requests.post, url, {"json": alert_data})
+            await self._post_json(url, alert_data)
 
-            self.logger.debug(f"Webhook alert sent to {url}")
+            self.logger.debug("Webhook alert sent")
 
         except Exception as e:
-            self.logger.error(f"Webhook alert failed: {e}")
+            # Type only: webhook URLs usually carry a secret.
+            self.logger.error(f"Webhook alert failed: {type(e).__name__}")
+
+    @staticmethod
+    async def _post_json(url: str, payload: Dict):
+        """POST ``payload`` as JSON off the event loop; raise unless accepted."""
+
+        def post():
+            requests.post(url, json=payload, timeout=10).raise_for_status()
+
+        await asyncio.get_running_loop().run_in_executor(None, post)
 
     def get_statistics(self) -> Dict[str, Any]:
         """Get alert statistics"""

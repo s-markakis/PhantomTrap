@@ -46,3 +46,7 @@ Thumbs.db
 
 # Claude
 .claude/
+
+# Generated per deployment, never commit
+config/ssh_host_key*
+data/ssh_host_key*

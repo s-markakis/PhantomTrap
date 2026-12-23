@@ -25,7 +25,8 @@ USER phantom
 # Default ports: dashboard 8080. Honeypot service ports (e.g. 22/80/3306) are
 # set in config/honeypot_config.json — publish them with -p at run time.
 # Binding port 22 inside the container does NOT need host root; map it with
-# `-p 22:22`. Keep the dashboard bound to 127.0.0.1 or reach it via -p 127.0.0.1:8080:8080.
+# `-p 22:22`. To reach the dashboard, set bind_address 0.0.0.0 and a new password
+# in the config, and publish it on loopback only: -p 127.0.0.1:8080:8080.
 EXPOSE 8080
 
 CMD ["python3", "core/manager.py"]

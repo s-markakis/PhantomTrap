@@ -350,3 +350,19 @@ async def test_push_event(dashboard, client):
             await broadcast_task
         except asyncio.CancelledError:
             pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bind", ["0.0.0.0", "::", "192.0.2.1"])
+async def test_refuses_default_password_on_a_reachable_address(bind):
+    server = DashboardServer({"port": 0, "bind_address": bind})
+    with pytest.raises(RuntimeError, match="default password"):
+        await server.start()
+
+
+def test_non_ascii_credentials_are_rejected_not_an_error():
+    import base64
+
+    server = DashboardServer({"username": "admin", "password": "s3cret"})
+    header = "Basic " + base64.b64encode("admin:κωδικός".encode()).decode()
+    assert server._credentials_valid(header) is False

@@ -14,6 +14,9 @@ from core.timeutil import utcnow
 
 from aiohttp import web, WSMsgType
 
+DEFAULT_PASSWORD = "changeme123"
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+
 
 def _safe_int(value: Optional[str], default: int) -> int:
     """Parse an int query parameter, falling back to a default on bad input."""
@@ -35,7 +38,7 @@ class DashboardServer:
         self.port = config.get("port", 8080)
         self.bind_address = config.get("bind_address", "127.0.0.1")
         self.username = config.get("username", "admin")
-        self.password = config.get("password", "changeme123")
+        self.password = config.get("password", DEFAULT_PASSWORD)
 
         self.app: Optional[web.Application] = None
         self.runner: Optional[web.AppRunner] = None
@@ -54,7 +57,12 @@ class DashboardServer:
 
     async def start(self):
         """Start the dashboard server."""
-        if self.password == "changeme123" and self.logger:
+        if self.password == DEFAULT_PASSWORD and self.bind_address not in LOOPBACK:
+            raise RuntimeError(
+                "refusing to expose the dashboard with the default password; "
+                "set 'dashboard.password' in the config"
+            )
+        if self.password == DEFAULT_PASSWORD and self.logger:
             self.logger.warning(
                 "Dashboard is using the default password — change "
                 "'dashboard.password' in the config before exposing it."
@@ -121,8 +129,8 @@ class DashboardServer:
             return False
         # Compare both fields with hmac.compare_digest so a wrong username
         # cannot be distinguished from a wrong password by response timing.
-        user_ok = hmac.compare_digest(user, self.username)
-        pass_ok = hmac.compare_digest(passwd, self.password)
+        user_ok = hmac.compare_digest(user.encode(), self.username.encode())
+        pass_ok = hmac.compare_digest(passwd.encode(), self.password.encode())
         return user_ok and pass_ok
 
     @web.middleware
