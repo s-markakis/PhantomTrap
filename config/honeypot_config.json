@@ -122,10 +122,18 @@
     }
   },
 
+  "encryption": {
+    "enabled": false,
+    "qsafe_bin": "qsafe",
+    "recipient_public": "config/keys/honeypot.pub",
+    "secrets_store": null
+  },
+
   "storage": {
     "session_database": "data/sessions.db",
     "malware_directory": "data/malware",
     "signatures_directory": "data/signatures",
+    "backup_directory": "data/backups",
     "json_session_backup": false
   },
 

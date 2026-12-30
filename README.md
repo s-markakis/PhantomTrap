@@ -127,6 +127,37 @@ The HTTP honeypot supports `apache`, `nginx`, and `iis` personalities. All heade
 }
 ```
 
+### Encryption at rest
+
+Optional, off by default. Captured samples, and a copy of the session database made at every clean shutdown, are sealed with [Qsafe](https://github.com/SP1R4/Qsafe) (X25519 + ML-KEM-1024) to a public key. The secret key stays on your workstation, so whoever breaks into the sensor cannot open them.
+
+```bash
+# On your workstation. Copy only the .pub file to the sensor's config/keys/.
+qsafe keygen --key-file honeypot.sec --pub-file honeypot.pub
+
+# Later, also on your workstation:
+qsafe decrypt --key-file honeypot.sec <sha256>.qsafe sample.bin
+```
+
+```json
+{
+  "encryption": {
+    "enabled": true,
+    "qsafe_bin": "qsafe",
+    "recipient_public": "config/keys/honeypot.pub"
+  }
+}
+```
+
+`recipient_public` can also be a list; any one of the matching secret keys opens the file.
+
+- **No plaintext fallback.** If `qsafe` or a key is missing, PhantomTrap refuses to start. If sealing a sample fails later, the sample is dropped and the session keeps its URL, hash and size.
+- **What stays readable on the sensor:** the live session database, the logs and the generated YARA rules, which can quote strings from a sample.
+- Backups go to `data/backups/`, one per shutdown. Nothing deletes old ones.
+- The Docker image does not include `qsafe`. Add it before you enable this there.
+
+Passwords and tokens can also stay out of the config file. Store one with `qsafe secrets set <name>`, write `"qsafe-secret:<name>"` as the value, and set `QSAFE_PASSPHRASE` when you start PhantomTrap (`encryption.secrets_store` picks another store file). A name that cannot be looked up stops the start.
+
 ---
 
 ## Project Structure
@@ -137,6 +168,7 @@ The HTTP honeypot supports `apache`, `nginx`, and `iis` personalities. All heade
 │   ├── manager.py            # Main orchestrator
 │   ├── database.py           # SQLite session storage (async)
 │   ├── system_profile.py     # Consistent randomized system identity
+│   ├── crypto.py             # Optional at-rest encryption (Qsafe)
 │   └── rate_limiter.py       # Per-IP sliding window rate limiter
 │
 ├── honeypots/
@@ -245,6 +277,7 @@ push and pull request (`.github/workflows/ci.yml`).
 | test_threat_analyzer.py   | Pattern matching, classification, scoring                    |
 | test_alert_system.py      | Webhook/Telegram payloads, no secrets in logs                |
 | test_capture_integrity.py | Real clients: startup, attribution, session lifecycle        |
+| test_crypto.py            | Sealing, no plaintext on failure, config secrets             |
 | test_download.py          | SSRF guard, redirects, size limit                            |
 | test_ssh_integration.py   | Interactive login with a real SSH client                     |
 
