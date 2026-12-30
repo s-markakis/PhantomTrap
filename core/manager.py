@@ -28,6 +28,7 @@ import uuid
 # `python3 core/manager.py` puts core/ on sys.path, not the repo root.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from core.crypto import EncryptionError, QsafeEncryptor, resolve_config_secrets
 from core.sanitize import escape_control
 from core.timeutil import utcnow
 
@@ -160,6 +161,7 @@ class HoneypotManager:
         self.alert_system = None
         self.intelligence_feed = None
         self.signature_generator = None
+        self.encryptor = QsafeEncryptor(config.get("encryption"))
 
         # New components
         self.database = None
@@ -221,6 +223,13 @@ class HoneypotManager:
     async def initialize(self):
         """Initialize all components"""
         self.logger.info("Initializing honeypot components...")
+
+        # Before anything listens or writes.
+        if self.encryptor.enabled:
+            self.encryptor.check()
+            self.logger.info(
+                f"Artifacts are sealed to {len(self.encryptor.recipients)} key(s)"
+            )
 
         # Load system profile
         try:
@@ -425,7 +434,25 @@ class HoneypotManager:
             await self.intelligence_feed.close()
         if self.database:
             await self.database.close()
+            if self.encryptor.enabled:
+                await self._backup_database()
         self.logger.info("All honeypots stopped")
+
+    async def _backup_database(self):
+        """Leave a sealed copy of the session database, safe to take off the box."""
+        storage = self.config.get("storage", {})
+        directory = storage.get("backup_directory", "data/backups")
+        name = f"sessions-{utcnow():%Y%m%dT%H%M%SZ}.db"
+        try:
+            with open(storage.get("session_database", "data/sessions.db"), "rb") as f:
+                data = f.read()
+            os.makedirs(directory, exist_ok=True)
+            path = await self.encryptor.seal_to_file(
+                data, os.path.join(directory, name)
+            )
+            self.logger.info(f"Sealed database backup: {path}")
+        except (OSError, EncryptionError) as e:
+            self.logger.error(f"No database backup: {e}")
 
     async def _on_connection(self, session: HoneypotSession):
         """Handle new connection. Returns False if it must be dropped."""
@@ -557,30 +584,36 @@ class HoneypotManager:
 
         file_hash = hashlib.sha256(file_data).hexdigest()
 
-        malware_path = f"data/malware/{file_hash}"
-        import os
-
-        os.makedirs(os.path.dirname(malware_path), exist_ok=True)
-        with open(malware_path, "wb") as f:
-            f.write(file_data)
-
         self.logger.warning(
             f"Malware downloaded [{session_id[:8]}]: {url} (SHA256: {file_hash})"
         )
 
-        session.files_downloaded.append(
-            {
-                "url": url,
-                "sha256": file_hash,
-                "size": len(file_data),
-                "timestamp": utcnow().isoformat(),
-                "path": malware_path,
-            }
-        )
-
+        # Recorded before it is stored: the attacker can hang up while the sample
+        # is being sealed, and that ends and saves the session.
+        download = {
+            "url": url,
+            "sha256": file_hash,
+            "size": len(file_data),
+            "timestamp": utcnow().isoformat(),
+        }
+        session.files_downloaded.append(download)
         session.malware_samples.append(file_hash)
         session.threat_level = ThreatLevel.CRITICAL
         self.stats["malware_captured"] += 1
+
+        malware_path = f"data/malware/{file_hash}"
+        os.makedirs(os.path.dirname(malware_path), exist_ok=True)
+        try:
+            if self.encryptor.enabled:
+                malware_path = await self.encryptor.seal_to_file(
+                    file_data, malware_path
+                )
+            else:
+                with open(malware_path, "wb") as f:
+                    f.write(file_data)
+            download["path"] = malware_path
+        except EncryptionError as e:
+            self.logger.error(f"Sample {file_hash} not stored: {e}")
 
         if self.threat_analyzer:
             malware_info = await self.threat_analyzer.analyze_malware(
@@ -764,8 +797,11 @@ async def main():
     with open(config_path, "r") as f:
         config = json.load(f)
 
-    manager = HoneypotManager(config)
-    await manager.initialize()
+    try:
+        manager = HoneypotManager(resolve_config_secrets(config))
+        await manager.initialize()
+    except EncryptionError as e:
+        sys.exit(f"[!] encryption: {e}")
 
     shutdown = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

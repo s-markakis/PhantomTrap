@@ -33,9 +33,15 @@ data/sessions/
 data/malware/
 data/signatures/
 data/logs/
+data/backups/
 data/*.db
 data/*.log
 data/*.mmdb
+
+# Secret keys do not belong on the sensor, or here
+config/keys/*
+!config/keys/*.pub
+*.qsafe
 
 # Config overrides (keep default, ignore local)
 config/system_profile.json
